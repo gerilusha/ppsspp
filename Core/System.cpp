@@ -397,6 +397,16 @@ static void MountFileSystems() {
 	// The memory stick with 8.3 names in the OEM code page. The 1.50 XMB's music browser uses it.
 	pspFileSystem.Mount("msoem0:", memstickSystem);
 
+	// The XMB saves a custom wallpaper and theme to flash1:/vsh/theme (wallpaper.bmp,
+	// custom_theme.dat), and refuses to set either without the directory. Firmware installs create
+	// it, but only since that was added, so a NAND set up before then needs it made here.
+	if (File::Exists(g_Config.nandRootDirectory / "flash0/vsh")) {
+		const Path themeDir = g_Config.nandRootDirectory / "flash1/vsh/theme";
+		if (!File::Exists(themeDir) && !File::CreateFullPath(themeDir)) {
+			WARN_LOG(Log::FileSystem, "Couldn't create %s", themeDir.c_str());
+		}
+	}
+
 	// TODO: These should be made "lazy" mounts.
 	auto flash0System = std::make_shared<DirectoryFileSystem>(&pspFileSystem, g_Config.nandRootDirectory / "flash0", FileSystemFlags::FLASH);
 	auto flash1System = std::make_shared<DirectoryFileSystem>(&pspFileSystem, g_Config.nandRootDirectory / "flash1", FileSystemFlags::FLASH);
