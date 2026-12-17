@@ -18,6 +18,8 @@
 #include <atomic>
 #include <mutex>
 #include <algorithm>
+#include <cmath>
+#include <vector>
 
 #include "Common/Common.h"
 #include "Common/File/Path.h"
@@ -52,6 +54,9 @@
 // Should be used to lock anything related to the outAudioQueue.
 // atomic locks are used on the lock. TODO: make this lock-free
 std::atomic_flag atomicLock_;
+
+// The video player's speed-control stretcher on the SRC channel, further down.
+void __AudioSRCResetStretch();
 
 int eventAudioUpdate = -1;
 
@@ -114,6 +119,7 @@ void __AudioInit() {
 		g_audioChans[i].clear();
 	}
 	g_audioSRC.clear();
+	__AudioSRCResetStretch();
 	__AudioRoutingInit();
 	audioInputInited = false;
 
@@ -192,6 +198,8 @@ void __AudioDoState(PointerWrap &p) {
 		}
 	}
 
+	// The stretcher's few milliseconds of audio aren't saved; it starts over.
+	__AudioSRCResetStretch();
 	if (s >= 3) {
 		g_audioSRC.DoState(p);
 		__AudioRoutingDoState(p);
@@ -500,6 +508,7 @@ u32 __AudioSRCEnqueueBlocking(AudioSRCChannel &chan, u32 samplePtr, int vol) {
 			chan.completion = true;
 			chan.playedSamples = 0;
 			chan.frac = 0;
+			__AudioSRCResetStretch();
 		}
 		chan.buffers[chan.bufferCount].address = samplePtr;
 		chan.buffers[chan.bufferCount].samples = chan.sampleCount;
@@ -639,25 +648,231 @@ static bool __AudioMixChannel(AudioChannel &chan) {
 	return false;
 }
 
+// Moves the SRC channel's read position on by `step` input samples, retiring buffers as they
+// run out. Returns whether a waiting thread was woken.
+static bool __AudioSRCAdvance(AudioSRCChannel &chan, u32 step) {
+	bool woke = false;
+	while (step > 0 && chan.bufferCount > 0) {
+		const u32 take = std::min(step, chan.buffers[0].samples - chan.playedSamples);
+		chan.playedSamples += take;
+		step -= take;
+		if (chan.playedSamples >= chan.buffers[0].samples) {
+			chan.buffers[0] = chan.buffers[1];
+			chan.bufferCount--;
+			chan.playedSamples = 0;
+			__AudioSRCPrefetch(chan);
+			woke |= __AudioSRCCompleted(chan);
+		}
+	}
+	return woke;
+}
+
+// The VSH video player's speed control (see sceVaudio_504E4745). On hardware the ME time-stretches
+// every buffer, so the pitch stays put while each buffer takes longer or shorter to play, and the
+// player, which paces itself on the blocking output, follows. Modelled with a small WSOLA stretcher
+// (overlap-add of segments, each placed where it best matches the previous one), which only runs
+// while the speed is off 1x. It pulls input from the channel only as it needs it, so buffers still
+// retire at the stretched rate, a few tens of milliseconds behind their audio.
+class SRCTimeStretch {
+public:
+	// 44.1kHz: 23ms segments, 6ms crossfades, and up to 9ms of search for the best join.
+	static constexpr int SEQ = 1024;
+	static constexpr int OVL = 256;
+	static constexpr int SEEK = 384;
+
+	void Reset() {
+		in_.clear();
+		out_.clear();
+		outPos_ = 0;
+		haveTail_ = false;
+		skipFrac_ = 0.0;
+	}
+	bool Idle() const { return in_.empty() && outPos_ >= out_.size(); }
+
+	// Input samples needed before the next segment can be made at this speed.
+	int Needed(double speed) const {
+		const int skip = (int)(speed * (SEQ - OVL) + skipFrac_) + 1;
+		return std::max(SEEK + SEQ, skip + OVL);
+	}
+	int InputCount() const { return (int)in_.size() / 2; }
+	void PushInput(int l, int r) {
+		in_.push_back((s16)l);
+		in_.push_back((s16)r);
+	}
+
+	bool PopOutput(int &l, int &r) {
+		if (outPos_ >= out_.size()) {
+			return false;
+		}
+		l = out_[outPos_];
+		r = out_[outPos_ + 1];
+		outPos_ += 2;
+		return true;
+	}
+
+	// Makes SEQ - OVL output samples from the input, which must hold Needed(speed) of them.
+	void Process(double speed) {
+		out_.clear();
+		outPos_ = 0;
+		const int offset = haveTail_ ? BestOffset() : 0;
+		const s16 *seg = &in_[offset * 2];
+		if (haveTail_) {
+			for (int i = 0; i < OVL; i++) {
+				const int w = (i << 15) / OVL;
+				out_.push_back((s16)(tail_[i * 2] + (((seg[i * 2] - tail_[i * 2]) * w) >> 15)));
+				out_.push_back((s16)(tail_[i * 2 + 1] + (((seg[i * 2 + 1] - tail_[i * 2 + 1]) * w) >> 15)));
+			}
+		} else {
+			out_.insert(out_.end(), seg, seg + OVL * 2);
+		}
+		out_.insert(out_.end(), seg + OVL * 2, seg + (SEQ - OVL) * 2);
+		memcpy(tail_, seg + (SEQ - OVL) * 2, sizeof(tail_));
+		haveTail_ = true;
+
+		skipFrac_ += speed * (SEQ - OVL);
+		const int skip = (int)skipFrac_;
+		skipFrac_ -= skip;
+		in_.erase(in_.begin(), in_.begin() + std::min((int)in_.size(), skip * 2));
+	}
+
+	// Back at 1x: plays out what is held, joined onto the input that is left, so the switch back
+	// to reading the channel directly loses nothing.
+	void Flush() {
+		out_.erase(out_.begin(), out_.begin() + std::min(out_.size(), outPos_));
+		outPos_ = 0;
+		const int n = InputCount();
+		if (haveTail_) {
+			const int fade = std::min(OVL, n);
+			for (int i = 0; i < OVL; i++) {
+				if (i < fade) {
+					const int w = (i << 15) / fade;
+					out_.push_back((s16)(tail_[i * 2] + (((in_[i * 2] - tail_[i * 2]) * w) >> 15)));
+					out_.push_back((s16)(tail_[i * 2 + 1] + (((in_[i * 2 + 1] - tail_[i * 2 + 1]) * w) >> 15)));
+				} else {
+					out_.push_back(tail_[i * 2]);
+					out_.push_back(tail_[i * 2 + 1]);
+				}
+			}
+			out_.insert(out_.end(), in_.begin() + std::min(OVL, n) * 2, in_.end());
+		} else {
+			out_.insert(out_.end(), in_.begin(), in_.end());
+		}
+		in_.clear();
+		haveTail_ = false;
+		skipFrac_ = 0.0;
+	}
+
+private:
+	// Where in the search window the input best continues the previous segment's tail. Mono and
+	// every other sample, coarse then fine, which keeps it to a few thousand multiplies a segment.
+	int BestOffset() const {
+		int tailMono[OVL / 2];
+		for (int i = 0; i < OVL / 2; i++) {
+			tailMono[i] = (tail_[i * 4] + tail_[i * 4 + 1]) >> 1;
+		}
+		auto score = [&](int k) {
+			const s16 *x = &in_[k * 2];
+			s64 corr = 0, energy = 1;
+			for (int i = 0; i < OVL / 2; i++) {
+				const int m = (x[i * 4] + x[i * 4 + 1]) >> 1;
+				corr += (s64)tailMono[i] * m;
+				energy += (s64)m * m;
+			}
+			return (double)corr / sqrt((double)energy);
+		};
+		int best = 0;
+		double bestScore = -1e300;
+		for (int k = 0; k < SEEK; k += 4) {
+			const double sc = score(k);
+			if (sc > bestScore) {
+				bestScore = sc;
+				best = k;
+			}
+		}
+		const int coarse = best;
+		for (int k = std::max(0, coarse - 3); k <= std::min(SEEK - 1, coarse + 3); k++) {
+			const double sc = score(k);
+			if (sc > bestScore) {
+				bestScore = sc;
+				best = k;
+			}
+		}
+		return best;
+	}
+
+	std::vector<s16> in_;
+	std::vector<s16> out_;
+	size_t outPos_ = 0;
+	s16 tail_[OVL * 2]{};
+	bool haveTail_ = false;
+	double skipFrac_ = 0.0;
+};
+
+static SRCTimeStretch srcStretch;
+
+void __AudioSRCResetStretch() {
+	srcStretch.Reset();
+}
+
 // Channel 8 never reaches the mixer on hardware - the DMA feeds the codec directly and the
 // codec resamples. Model that as a read straight through the pending buffers at the ratio
 // between the reserved frequency and the output rate.
 static bool __AudioMixSRC(AudioSRCChannel &chan) {
-	if (chan.bufferCount == 0) {
+	if (chan.bufferCount == 0 && srcStretch.Idle()) {
 		return false;
 	}
 
 	// Zero means "whatever the output is running at", so no conversion.
 	const int inRate = srcFrequency != 0 ? srcFrequency : mixFrequency;
-	// The video player's playback speed (see sceVaudio_504E4745) scales how fast the buffers are read.
-	const u32 ratio = (u32)((((u64)(u32)inRate << 16) * (u32)__VaudioSpeedParam()) / ((u64)(u32)mixFrequency * 0x800));
+	const int speedParam = __VaudioSpeedParam();
+	// The stretcher works at the output rate. Should anything combine the speed control with an
+	// odd rate, the speed is folded into the resampling instead, which shifts the pitch too.
+	const bool stretchable = inRate == mixFrequency;
+	const u32 ratio = stretchable ? 0x10000 : (u32)((((u64)(u32)inRate << 16) * (u32)speedParam) / ((u64)(u32)mixFrequency * 0x800));
 	// At the output rate the fraction never moves off zero, so there is nothing to interpolate.
 	const bool resampling = ratio != 0x10000;
 	const int leftVol = chan.leftVolume;
 	const int rightVol = chan.rightVolume;
+	const double speed = speedParam / (double)0x800;
 
 	bool woke = false;
 	for (int out = 0; out < hwBlockSize; out++) {
+		if (stretchable && (speedParam != 0x800 || !srcStretch.Idle())) {
+			int l, r;
+			if (!srcStretch.PopOutput(l, r)) {
+				if (speedParam == 0x800) {
+					srcStretch.Flush();
+				} else {
+					// Pull just enough to make the next segment.
+					const int needed = srcStretch.Needed(speed);
+					while (srcStretch.InputCount() < needed && chan.bufferCount > 0) {
+						int il = 0, ir = 0;
+						if (chan.mute || !__AudioSRCReadSample(chan, 0, chan.playedSamples, il, ir)) {
+							il = ir = 0;
+						}
+						srcStretch.PushInput(il, ir);
+						woke |= __AudioSRCAdvance(chan, 1);
+					}
+					if (srcStretch.InputCount() >= needed) {
+						srcStretch.Process(speed);
+					}
+				}
+				if (!srcStretch.PopOutput(l, r)) {
+					if (srcStretch.Idle() && speedParam == 0x800) {
+						// Fully played out: read the channel directly from here on.
+						srcStretch.Reset();
+						out--;
+						continue;
+					}
+					// Underrun, as below.
+					break;
+				}
+			}
+			mixBuffer[out * 2] += ApplyChannelVolume(l, leftVol);
+			mixBuffer[out * 2 + 1] += ApplyChannelVolume(r, rightVol);
+			continue;
+		}
+
 		if (chan.bufferCount == 0) {
 			// Underrun. The rest of the block stays silent, like a descriptor the game
 			// never got around to arming.
@@ -686,20 +901,9 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 		}
 
 		chan.frac += ratio;
-		u32 step = chan.frac >> 16;
+		const u32 step = chan.frac >> 16;
 		chan.frac &= 0xFFFF;
-		while (step > 0 && chan.bufferCount > 0) {
-			const u32 take = std::min(step, chan.buffers[0].samples - chan.playedSamples);
-			chan.playedSamples += take;
-			step -= take;
-			if (chan.playedSamples >= chan.buffers[0].samples) {
-				chan.buffers[0] = chan.buffers[1];
-				chan.bufferCount--;
-				chan.playedSamples = 0;
-				__AudioSRCPrefetch(chan);
-				woke |= __AudioSRCCompleted(chan);
-			}
-		}
+		woke |= __AudioSRCAdvance(chan, step);
 	}
 	return woke;
 }

@@ -167,8 +167,8 @@ static u32 sceVaudioChReserveBuffering(int sampleCount, int freq, int format) {
 // the parameter (sceVaudio_504E4745). The video player's speed setting drives it: 0x800 is normal
 // speed, 0x400 half and 0x1000 double (it ramps between them in 0.1x steps), so it looks like a
 // time-stretch. Each buffer then takes 0x800 / param times as long to play, and since the player
-// paces its decoding on the blocking output, the video follows. Approximated by reading the SRC
-// channel faster or slower, which shifts the pitch along with the speed.
+// paces its decoding on the blocking output, the video follows. The SRC mixer models it with a
+// time-stretch of its own (SRCTimeStretch in __sceAudio.cpp), so the pitch stays put.
 static u32 sceVaudio_E8E78DC8(int sampleCount, int freq, int format) {
 	u32 result = sceVaudioChReserve(sampleCount, freq, format);
 	if (result == 0) {
