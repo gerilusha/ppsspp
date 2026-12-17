@@ -723,6 +723,12 @@ static int sceMpegBaseCscInit(int bufferWidth) {
 // its own. We convert with the standard matrix whatever this says.
 static int sceMpegBaseCscInitMatrix(int bufferWidth, u32 matrixAddr) {
 	g_mpegBaseBufferWidth = bufferWidth ? bufferWidth : 512;
+	// The pixel mode goes back to 8888 here. The VSH's video player converts Scene Search
+	// thumbnails at 5650 (CscInit, then sceMpegbase_0530BE4E(1)), and when playback resumes it
+	// only calls CscInit and this, never setting the mode back - so on hardware the init must
+	// reset it. Kept to this VSH-only call for now; until it, every frame after a Scene Search
+	// came out as 16-bit pixels shown as 32-bit (two squashed green-and-pink copies), until reboot.
+	g_mpegBasePixelMode = GE_CMODE_32BIT_ABGR8888;
 	if (!Memory::IsValidRange(matrixAddr, 22)) {
 		return hleLogError(Log::Mpeg, -1, "bad matrix pointer");
 	}
