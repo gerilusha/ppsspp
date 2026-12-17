@@ -39,6 +39,7 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/__sceAudio.h"
+#include "Core/HLE/sceVaudio.h"
 #include "Core/HLE/sceAudio.h"
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelThread.h"
@@ -648,7 +649,8 @@ static bool __AudioMixSRC(AudioSRCChannel &chan) {
 
 	// Zero means "whatever the output is running at", so no conversion.
 	const int inRate = srcFrequency != 0 ? srcFrequency : mixFrequency;
-	const u32 ratio = (u32)(((u64)(u32)inRate << 16) / (u32)mixFrequency);
+	// The video player's playback speed (see sceVaudio_504E4745) scales how fast the buffers are read.
+	const u32 ratio = (u32)((((u64)(u32)inRate << 16) * (u32)__VaudioSpeedParam()) / ((u64)(u32)mixFrequency * 0x800));
 	// At the output rate the fraction never moves off zero, so there is nothing to interpolate.
 	const bool resampling = ratio != 0x10000;
 	const int leftVol = chan.leftVolume;

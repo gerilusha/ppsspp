@@ -164,13 +164,21 @@ static u32 sceVaudioChReserveBuffering(int sampleCount, int freq, int format) {
 // ChReserveBuffering, after setting up an effect on the ME (command 0x124, with the frequency and
 // sample count): vaudio.prx then passes every buffer through the ME with a parameter that starts at
 // 0x800, and ChRelease tears it down (0x126). The VSH's video player uses it, and only it changes
-// the parameter (sceVaudio_504E4745). Unknown what the effect is, so the audio goes out unchanged.
+// the parameter (sceVaudio_504E4745). The video player's speed setting drives it: 0x800 is normal
+// speed, 0x400 half and 0x1000 double (it ramps between them in 0.1x steps), so it looks like a
+// time-stretch. Each buffer then takes 0x800 / param times as long to play, and since the player
+// paces its decoding on the blocking output, the video follows. Approximated by reading the SRC
+// channel faster or slower, which shifts the pitch along with the speed.
 static u32 sceVaudio_E8E78DC8(int sampleCount, int freq, int format) {
 	u32 result = sceVaudioChReserve(sampleCount, freq, format);
 	if (result == 0) {
 		vaudioMeParam = 0x800;
 	}
 	return result;
+}
+
+int __VaudioSpeedParam() {
+	return vaudioMeParam > 0 ? vaudioMeParam : 0x800;
 }
 
 static u32 sceVaudio_504E4745(int param) {

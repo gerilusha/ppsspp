@@ -25,3 +25,5 @@ void Register_sceVaudio_driver();
 void __VaudioInit();
 void __VaudioDoState(PointerWrap &p);
 
+// The ME speed parameter of a channel reserved by the VSH video player: 0x800 is normal speed.
+int __VaudioSpeedParam();
